@@ -1,7 +1,6 @@
 mod error;
 mod listener;
 mod common;
-mod ping_tracker;
 mod socket;
 mod raw_msg;
 mod connect_info;

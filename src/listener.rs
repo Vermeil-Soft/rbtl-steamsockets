@@ -107,6 +107,7 @@ impl Listener {
                     let remote_identity = connected.remote();
                     let remote = Socket::from_listener(
                         connected.take_connection(),
+                        self.steam_client.networking_sockets(),
                         remote_identity.clone(),
                     );
                     self.remotes.insert(remote_identity, remote);

@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 use crate::{
-    common::{SeqId, is_seq_id_past}, error::Error, ping_tracker::PingTracker, raw_msg
+    common::{SeqId, is_seq_id_past}, error::Error, raw_msg
 };
 
 use rbtl_core::{Status, Event};
@@ -77,7 +77,8 @@ pub struct Socket {
     pub (crate) net_conn: NetConnection,
     // temporary buffer reused to avoid reallocation
     tmp_buff: Vec<u8>,
-    ping_tracker: PingTracker,
+    /// used to ask steam about the connection, e.g. the ping
+    sockets: NetworkingSockets,
 
     events: VecDeque<SocketEvent>,
     status: SocketStatus,
@@ -169,11 +170,11 @@ impl Socket {
         options
     }
 
-    pub (crate) fn from_net_conn(net_conn: NetConnection, remote_identity: NetworkingIdentity, config: SocketConfig) -> Self {
+    pub (crate) fn from_net_conn(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity, config: SocketConfig) -> Self {
         Self {
             net_conn,
+            sockets,
             tmp_buff: Vec::new(),
-            ping_tracker: PingTracker::new(),
             received_seq_ids: Default::default(),
             events: Default::default(),
             remote_identity,
@@ -185,8 +186,8 @@ impl Socket {
     }
 
     /// Like `from_net_conn`, but instantly started in the connected state
-    pub (crate) fn from_listener(net_conn: NetConnection, remote_identity: NetworkingIdentity) -> Self {
-        let mut r = Self::from_net_conn(net_conn, remote_identity, Default::default());
+    pub (crate) fn from_listener(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity) -> Self {
+        let mut r = Self::from_net_conn(net_conn, sockets, remote_identity, Default::default());
         r.update_status(SocketStatus::Connected);
         r
     }
@@ -198,11 +199,12 @@ impl Socket {
     pub fn new_with(steam: &SteamClient, params: SocketCreateParams, config: SocketConfig) -> Result<Self, Error> {
         let net_options = Self::get_networking_options(config.timeout);
         log::info!("trying to connect to id {:?}", params.remote_identity);
-        let net_conn = steam.networking_sockets()
+        let sockets = steam.networking_sockets();
+        let net_conn = sockets
             .connect_p2p(params.remote_identity.clone(), params.virt_port, net_options)
             .map_err(|e| Error::from_cause("failed to create steamworks-networkingsockets handle", e))?;
 
-        Ok(Self::from_net_conn(net_conn, params.remote_identity, config))
+        Ok(Self::from_net_conn(net_conn, sockets, params.remote_identity, config))
     }
 
     /// Processes this socket's internals.
@@ -238,7 +240,6 @@ impl Socket {
             };
             for ack_seq_id in raw_msg_in.common.acks() {
                 self.waiting_acks.remove(ack_seq_id);
-                self.ping_tracker.pong(*ack_seq_id);
             }
             if msg_flags.contains(SendFlags::RELIABLE) {
                 self.received_seq_ids.push_back(raw_msg_in.common.seq_id);
@@ -282,12 +283,29 @@ impl Socket {
         self.events.pop_front()
     }
 
-    pub fn avg_ping(&self, seconds: f32) -> Option<f32> {
-        self.ping_tracker.avg_ping(seconds)
+    /// Returns the ping to the remote in ms, as measured by steam.
+    ///
+    /// Returns None if we are not connected, or if steam doesn't know it yet.
+    pub fn steam_ping(&self) -> Option<u32> {
+        if !self.status.is_connected() {
+            return None;
+        }
+        let (info, _lanes) = self.sockets.get_realtime_connection_status(&self.net_conn, 0).ok()?;
+        // negative when unknown
+        u32::try_from(info.ping()).ok()
     }
 
+    /// Returns the ping to the remote in ms, as measured by steam.
+    ///
+    /// Steam's ping is already smoothed over time, so `seconds` is ignored: it is only here to match the other
+    /// implementations.
+    pub fn avg_ping(&self, _seconds: f32) -> Option<f32> {
+        self.steam_ping().map(|ping| ping as f32)
+    }
+
+    /// Returns the ping in ms as measured by steam, and when it was read (always now).
     pub fn last_ping_info(&self) -> Option<(u32, Instant)> {
-        self.ping_tracker.last_ping_info()
+        self.steam_ping().map(|ping| (ping, Instant::now()))
     }
 
     fn get_seq_id(&mut self) -> SeqId {
@@ -307,7 +325,6 @@ impl Socket {
             SendFlags::UNRELIABLE_NO_NAGLE
         };
         if send_options.reliable {
-            self.ping_tracker.ping(seq_id);
             self.waiting_acks.insert(seq_id);
         }
 

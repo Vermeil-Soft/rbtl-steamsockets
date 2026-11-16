@@ -1,17 +1,16 @@
 use std::{collections::VecDeque, time::{Duration, Instant}};
 
 use crate::{
-    common::{SeqId, is_seq_id_past}, error::Error, raw_msg
+    common::SeqId, error::Error, raw_msg
 };
 
 use rbtl_core::{Status, Event};
 
-use hashbrown::HashSet;
 use steamworks::{
     Client as SteamClient,
-    networking_sockets::{ListenSocket, NetConnection, NetworkingSockets},
+    networking_sockets::{NetConnection, NetworkingSockets},
     networking_types::{
-        NetworkingConfigEntry, NetworkingConfigValue, NetworkingIdentity, NetworkingMessage, NetConnectionEvent,
+        AppNetConnectionEnd, NetworkingConfigEntry, NetworkingConfigValue, NetworkingIdentity,
         NetConnectionEnd, SendFlags, NetworkingConnectionState
     }
 };
@@ -83,8 +82,69 @@ impl SocketEvent {
     }
 }
 
+/// What we know about a message we sent, see `SentMessages`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentMessage {
+    /// sent unreliable: the remote never acknowledges it, so we can't know if it was received
+    Unreliable,
+    WaitingAck,
+    Acked,
+}
+
+/// What we know about the last `SentMessages::LEN` messages we sent, to answer `is_seq_id_received`.
+///
+/// Older messages are forgotten, so the memory is bounded even if the remote stops acknowledging.
+#[derive(Debug, Default)]
+struct SentMessages {
+    /// the last element is the message with seq_id `next_seq_id - 1`, the one before `next_seq_id - 2`, ...
+    messages: VecDeque<SentMessage>,
+    next_seq_id: SeqId,
+}
+
+impl SentMessages {
+    const LEN: usize = 1024;
+
+    /// The seq_id the next sent message will have
+    fn next_seq_id(&self) -> SeqId {
+        self.next_seq_id
+    }
+
+    /// Records that the message with seq_id `next_seq_id()` was sent
+    fn push(&mut self, sent: SentMessage) {
+        if self.messages.len() == Self::LEN {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(sent);
+        self.next_seq_id = self.next_seq_id.wrapping_add(1);
+    }
+
+    fn index(&self, seq_id: SeqId) -> Option<usize> {
+        // 0 for the last sent message; ids "in the future" wrap to a huge age, which is never in the window
+        let age = self.next_seq_id.wrapping_sub(1).wrapping_sub(seq_id) as usize;
+        if age < self.messages.len() {
+            Some(self.messages.len() - 1 - age)
+        } else {
+            None
+        }
+    }
+
+    fn get(&self, seq_id: SeqId) -> Option<SentMessage> {
+        self.index(seq_id).map(|i| self.messages[i])
+    }
+
+    /// The remote acknowledged `seq_id`. Acks for messages we don't know (or not reliable) are ignored.
+    fn ack(&mut self, seq_id: SeqId) {
+        if let Some(i) = self.index(seq_id) {
+            if self.messages[i] == SentMessage::WaitingAck {
+                self.messages[i] = SentMessage::Acked;
+            }
+        }
+    }
+}
+
 pub struct Socket {
-    pub (crate) net_conn: NetConnection,
+    /// None once we have closed the connection ourselves (steam's close consumes it)
+    pub (crate) net_conn: Option<NetConnection>,
     // temporary buffer reused to avoid reallocation
     tmp_buff: Vec<u8>,
     /// used to ask steam about the connection, e.g. the ping
@@ -95,12 +155,10 @@ pub struct Socket {
     remote_identity: NetworkingIdentity,
     config: SocketConfig,
 
-    // seq ids that we have received from remote, and need to be acknowledged 
+    // seq ids that we have received from remote, and need to be acknowledged
     received_seq_ids: VecDeque<SeqId>,
 
-    next_seq_id: SeqId,
-    // seq_ids where we are waiting for a confirmation. only used for `is_seq_id_received`
-    waiting_acks: HashSet<SeqId>,
+    sent_messages: SentMessages,
 }
 
 impl std::fmt::Debug for Socket {
@@ -110,8 +168,7 @@ impl std::fmt::Debug for Socket {
             .field("remote_identity", &self.remote_identity)
             .field("config", &self.config)
             .field("received_seq_ids", &self.received_seq_ids)
-            .field("next_seq_id", &self.next_seq_id)
-            .field("waiting_acks", &self.waiting_acks)
+            .field("next_seq_id", &self.sent_messages.next_seq_id())
             .finish_non_exhaustive()
     }
 }
@@ -182,7 +239,7 @@ impl Socket {
 
     pub (crate) fn from_net_conn(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity, config: SocketConfig) -> Self {
         Self {
-            net_conn,
+            net_conn: Some(net_conn),
             sockets,
             tmp_buff: Vec::new(),
             received_seq_ids: Default::default(),
@@ -190,8 +247,7 @@ impl Socket {
             remote_identity,
             config,
             status: SocketStatus::Connecting,
-            next_seq_id: 0,
-            waiting_acks: HashSet::new(),
+            sent_messages: Default::default(),
         }
     }
 
@@ -225,9 +281,15 @@ impl Socket {
         if !self.status.can_use_net_conn() {
             return
         }
-        self.net_conn.run_callbacks();
-        self.process_incoming_messages();
+        self.process_from_listener();
         self.process_status_change();
+    }
+
+    /// What the listener does for each of its remotes: status changes are received by the listener itself.
+    pub (crate) fn process_from_listener(&mut self) {
+        let Some(net_conn) = &self.net_conn else { return };
+        net_conn.run_callbacks();
+        self.process_incoming_messages();
     }
 
     pub fn post_process(&mut self) {
@@ -237,8 +299,9 @@ impl Socket {
         self.send_acks();
     }
 
-    pub (crate) fn process_incoming_messages(&mut self) {
-        self.net_conn.receive_messages_with(|networking_message| {
+    fn process_incoming_messages(&mut self) {
+        let Some(net_conn) = &mut self.net_conn else { return };
+        net_conn.receive_messages_with(|networking_message| {
             let msg_flags = networking_message.send_flags();
 
             let Some(raw_msg_in) = raw_msg::RawMsgIn::decode_from(&mut self.tmp_buff, networking_message.data()) else {
@@ -249,7 +312,7 @@ impl Socket {
                 return;
             };
             for ack_seq_id in raw_msg_in.common.acks() {
-                self.waiting_acks.remove(ack_seq_id);
+                self.sent_messages.ack(*ack_seq_id);
             }
             // only messages with data have a seq_id to acknowledge: ack-only messages are reliable too, but acking
             // them would make both sides send acks of acks back and forth forever
@@ -270,17 +333,19 @@ impl Socket {
     }
 
     fn process_status_change(&mut self) {
-        while let Some(event) = self.net_conn.try_receive_event() {
+        while let Some(event) = self.net_conn.as_ref().and_then(|net_conn| net_conn.try_receive_event()) {
             self.update_status(SocketStatus::from_networking_conn_state(&event.new_state));
         }
     }
 
-    pub fn raw(&self) -> &NetConnection {
-        &self.net_conn
+    /// The steam connection, None once we have ended it (see `send_end`)
+    pub fn raw(&self) -> Option<&NetConnection> {
+        self.net_conn.as_ref()
     }
 
-    pub fn raw_mut(&mut self) -> &mut NetConnection {
-        &mut self.net_conn
+    /// The steam connection, None once we have ended it (see `send_end`)
+    pub fn raw_mut(&mut self) -> Option<&mut NetConnection> {
+        self.net_conn.as_mut()
     }
 
     pub fn status(&self) -> SocketStatus {
@@ -302,7 +367,8 @@ impl Socket {
         if !self.status.is_connected() {
             return None;
         }
-        let (info, _lanes) = self.sockets.get_realtime_connection_status(&self.net_conn, 0).ok()?;
+        let net_conn = self.net_conn.as_ref()?;
+        let (info, _lanes) = self.sockets.get_realtime_connection_status(net_conn, 0).ok()?;
         // negative when unknown
         u32::try_from(info.ping()).ok()
     }
@@ -320,21 +386,15 @@ impl Socket {
         self.steam_ping().map(|ping| (ping, Instant::now()))
     }
 
-    fn get_seq_id(&mut self) -> SeqId {
-        let seq_id = self.next_seq_id;
-        self.next_seq_id = self.next_seq_id.wrapping_add(1);
-        seq_id
-    }
-
     pub fn send_data(&mut self, data: &[u8], send_options: SendOptions) -> Result<SeqId, Error> {
-        if !self.status.can_use_net_conn() {
+        let Some(net_conn) = self.net_conn.as_ref().filter(|_| self.status.can_use_net_conn()) else {
             return Err(Error::new("failed to send p2p steamworks sockets msg: disconnected"));
-        }
+        };
         if data.is_empty() {
             // a message without data has no seq_id on the wire (see raw_msg), so it could never be acknowledged
             return Err(Error::new("failed to send p2p steamworks sockets msg: empty messages can't be sent"));
         }
-        let seq_id = self.get_seq_id();
+        let seq_id = self.sent_messages.next_seq_id();
         let send_flags = if send_options.reliable {
             SendFlags::RELIABLE_NO_NAGLE
         } else {
@@ -343,13 +403,12 @@ impl Socket {
 
         let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, seq_id, data);
         raw_msg_out.encode_into(&mut self.tmp_buff);
-        if let Err(e) = self.net_conn.send_message(&self.tmp_buff, send_flags) {
+        if let Err(e) = net_conn.send_message(&self.tmp_buff, send_flags) {
             Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
             return Err(Error::from_cause("failed to send p2p steamworks sockets msg", e));
         }
-        if send_options.reliable {
-            self.waiting_acks.insert(seq_id);
-        }
+        // the seq_id is only used up once the message is really sent
+        self.sent_messages.push(if send_options.reliable { SentMessage::WaitingAck } else { SentMessage::Unreliable });
 
         Ok(seq_id)
     }
@@ -365,15 +424,16 @@ impl Socket {
     ///
     /// They are usually sent at the same time as messages, but sometimes we don't have messages
     /// to send, so this must be called manually just in case.
-    /// 
+    ///
     /// Automatically called by `post_processing`
     pub fn send_acks(&mut self) {
+        let Some(net_conn) = &self.net_conn else { return };
         // a message holds a limited number of acks: send as many as needed, so they never pile up
         while !self.received_seq_ids.is_empty() {
             // a message without data doesn't carry its seq_id (see raw_msg), so don't use up one
             let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, 0, &[]);
             raw_msg_out.encode_into(&mut self.tmp_buff);
-            if let Err(e) = self.net_conn.send_message(&self.tmp_buff, SendFlags::RELIABLE_NO_NAGLE) {
+            if let Err(e) = net_conn.send_message(&self.tmp_buff, SendFlags::RELIABLE_NO_NAGLE) {
                 log::warn!("failed to send p2p steamworks ack msg: {}", e);
                 Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
                 return;
@@ -385,9 +445,17 @@ impl Socket {
         self.remote_identity.clone()
     }
 
-    pub fn is_seq_id_received(&self, seq_id: SeqId) -> bool {
-        let last_sent_seq_id = self.next_seq_id.wrapping_sub(1);
-        is_seq_id_past(last_sent_seq_id, seq_id) && !self.waiting_acks.contains(&seq_id)
+    /// Returns whether or not a sent message has been received by the remote.
+    ///
+    /// Ok(true) = has been received
+    /// Ok(false) = has not been received yet
+    /// Err(()) = sent unreliable (we can't know), invalid seq_id, or sent too long ago (more than 1024 messages ago)
+    pub fn is_seq_id_received(&self, seq_id: SeqId) -> Result<bool, ()> {
+        match self.sent_messages.get(seq_id) {
+            Some(SentMessage::Acked) => Ok(true),
+            Some(SentMessage::WaitingAck) => Ok(false),
+            Some(SentMessage::Unreliable) | None => Err(()),
+        }
     }
 
     pub (crate) fn apply_config(&mut self) -> bool {
@@ -395,18 +463,19 @@ impl Socket {
         if !self.status.can_use_net_conn() {
             return false
         }
+        let Some(net_conn) = &self.net_conn else { return false };
         if let Some(timeout) = &self.config.timeout {
             let timeout_ms = timeout.as_millis() as i32;
-            let ok1 = self.net_conn.set_config_value(NetworkingConfigEntry::new_int32(
+            let ok1 = net_conn.set_config_value(NetworkingConfigEntry::new_int32(
                 NetworkingConfigValue::TimeoutInitial, timeout_ms
             ));
-            let ok2 = self.net_conn.set_config_value(NetworkingConfigEntry::new_int32(
+            let ok2 = net_conn.set_config_value(NetworkingConfigEntry::new_int32(
                 NetworkingConfigValue::TimeoutConnected, timeout_ms
             ));
             ok1 && ok2
         } else {
-            let ok1 = self.net_conn.unset_config_value(NetworkingConfigValue::TimeoutInitial);
-            let ok2 = self.net_conn.unset_config_value(NetworkingConfigValue::TimeoutConnected);
+            let ok1 = net_conn.unset_config_value(NetworkingConfigValue::TimeoutInitial);
+            let ok2 = net_conn.unset_config_value(NetworkingConfigValue::TimeoutConnected);
             ok1 && ok2
         }
     }
@@ -425,12 +494,22 @@ impl Socket {
         !self.status.can_use_net_conn() && self.events.is_empty()
     }
 
+    /// Ends the connection: the remote is told, after steam has sent everything still queued.
+    ///
+    /// The socket can't send nor receive anything after this, but its events can still be read.
     pub fn send_end(&mut self) {
+        self.close_net_conn();
         self.set_terminated(false);
-        // self.net_conn.close(NetConnectionEnd::MiscGeneric, None, enable_linger);
-        // we can't really do anything here... steamworks's net_conn.close consumes the socket and with good
-        // reason: it actually completely frees the underlying socket and makes it unusable
-        // so basically this function is useless as-is
+    }
+
+    /// Closes the steam connection, if not already done.
+    ///
+    /// "linger" lets steam keep sending the reliable messages still queued before really closing,
+    /// so the last messages are not lost.
+    fn close_net_conn(&mut self) {
+        if let Some(net_conn) = self.net_conn.take() {
+            net_conn.close(NetConnectionEnd::App(AppNetConnectionEnd::generic_normal()), Some("ended"), true);
+        }
     }
 
     pub fn set_terminated(&mut self, by_remote: bool) {
@@ -440,5 +519,57 @@ impl Socket {
     /// Sets the status from the reason steam gives for a disconnection
     pub (crate) fn set_disconnected(&mut self, end_reason: &NetConnectionEnd) {
         self.update_status(SocketStatus::from_end_reason(end_reason));
+    }
+}
+
+impl Drop for Socket {
+    /// Without this, dropping the `NetConnection` closes it without linger: queued messages would be lost
+    fn drop(&mut self) {
+        self.close_net_conn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_messages_window() {
+        let mut sent = SentMessages::default();
+        assert_eq!(sent.get(0), None);
+        sent.push(SentMessage::WaitingAck); // 0
+        sent.push(SentMessage::Unreliable); // 1
+        sent.push(SentMessage::WaitingAck); // 2
+        assert_eq!(sent.get(0), Some(SentMessage::WaitingAck));
+        assert_eq!(sent.get(1), Some(SentMessage::Unreliable));
+        // not sent yet
+        assert_eq!(sent.get(3), None);
+        assert_eq!(sent.get(u32::MAX), None);
+
+        sent.ack(2);
+        sent.ack(1); // unreliable: stays unknown
+        sent.ack(500); // never sent: ignored
+        assert_eq!(sent.get(2), Some(SentMessage::Acked));
+        assert_eq!(sent.get(1), Some(SentMessage::Unreliable));
+        assert_eq!(sent.get(0), Some(SentMessage::WaitingAck));
+
+        // old messages are forgotten, the memory stays bounded
+        for _ in 0..SentMessages::LEN {
+            sent.push(SentMessage::WaitingAck);
+        }
+        assert_eq!(sent.messages.len(), SentMessages::LEN);
+        assert_eq!(sent.get(2), None);
+        assert_eq!(sent.get(3), Some(SentMessage::WaitingAck));
+    }
+
+    #[test]
+    fn sent_messages_wrapping_seq_id() {
+        let mut sent = SentMessages { messages: VecDeque::new(), next_seq_id: u32::MAX };
+        sent.push(SentMessage::WaitingAck); // u32::MAX
+        sent.push(SentMessage::WaitingAck); // 0
+        sent.ack(u32::MAX);
+        assert_eq!(sent.get(u32::MAX), Some(SentMessage::Acked));
+        assert_eq!(sent.get(0), Some(SentMessage::WaitingAck));
+        assert_eq!(sent.next_seq_id(), 1);
     }
 }

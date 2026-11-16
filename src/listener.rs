@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use steamworks::{
     Client as SteamClient, FriendFlags, networking_sockets::{ListenSocket},
     networking_types::{
-        ConnectionRequest, ListenSocketEvent, NetworkingIdentity, NetConnectionEnd
+        ConnectionRequest, ListenSocketEvent, NetworkingIdentity
     }
 };
 use hashbrown::HashMap;
@@ -37,12 +37,13 @@ impl Default for ListenerConfig {
 }
 
 pub struct Listener {
+    // fields are dropped in order: the remotes must be closed (with linger) before the listen socket
+    remotes: HashMap<NetworkingIdentity, Socket>,
+
     steam_client: SteamClient,
     listen_socket: ListenSocket,
 
     listener_config: ListenerConfig,
-
-    remotes: HashMap<NetworkingIdentity, Socket>,
 }
 
 impl Listener {
@@ -126,8 +127,7 @@ impl Listener {
     fn process_remotes(&mut self) {
         for (_net_id, remote) in &mut self.remotes {
             // important: do not process events here, it's always done at the listener level for the listener
-            remote.net_conn.run_callbacks();
-            remote.process_incoming_messages();
+            remote.process_from_listener();
         }
     }
 
@@ -210,12 +210,25 @@ impl Listener {
         Some(Ok(ConnectInfo::new(self.steam_client.user().steam_id())))
     }
 
+    /// Ends the connection with the remote. Returns true if it existed and was not already disconnected.
+    ///
+    /// The remote is kept until its `Terminated` event has been read, then removed by `process`.
     pub fn disconnect(&mut self, remote: &NetworkingIdentity) -> bool {
-        if let Some(remote) = self.remotes.remove(remote) {
-            remote.net_conn.close(NetConnectionEnd::MiscGeneric, None, true);
-            true
-        } else {
-            false
+        match self.remotes.get_mut(remote) {
+            Some(remote) if remote.status().can_use_net_conn() => {
+                remote.send_end();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// Ends the connection with every remote, see `disconnect`
+    pub fn end(&mut self) {
+        for remote in self.remotes.values_mut() {
+            if remote.status().can_use_net_conn() {
+                remote.send_end();
+            }
         }
     }
 

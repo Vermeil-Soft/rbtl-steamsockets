@@ -209,6 +209,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "poly1305"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -348,10 +354,10 @@ dependencies = [
 [[package]]
 name = "steamworks"
 version = "0.13.1"
-source = "git+https://github.com/Vermeil-Soft/steamworks-rs.git?branch=networking_identity_fix2#40d5659d5254329156c8244e74514db5bc3bfd4b"
+source = "git+https://github.com/Noxime/steamworks-rs.git?rev=099424d8#099424d8446ca3a5e3eb93e178f71b03efd35390"
 dependencies = [
  "bitflags",
- "paste",
+ "pastey",
  "steamworks-sys",
  "thiserror",
 ]
@@ -359,7 +365,7 @@ dependencies = [
 [[package]]
 name = "steamworks-sys"
 version = "0.13.0"
-source = "git+https://github.com/Vermeil-Soft/steamworks-rs.git?branch=networking_identity_fix2#40d5659d5254329156c8244e74514db5bc3bfd4b"
+source = "git+https://github.com/Noxime/steamworks-rs.git?rev=099424d8#099424d8446ca3a5e3eb93e178f71b03efd35390"
 
 [[package]]
 name = "subtle"

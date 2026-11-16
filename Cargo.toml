@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 # steamworks = { version = ">=0.13, <1" }
-steamworks = { git = "https://github.com/Vermeil-Soft/steamworks-rs.git", branch = "networking_identity_fix2"}
+steamworks = { git = "https://github.com/Noxime/steamworks-rs.git", rev = "099424d8"}
 rbtl-core = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "4c9cd405" }
 hashbrown = ">=0.9, <1"
 log = "0.4"

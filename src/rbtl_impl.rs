@@ -61,7 +61,7 @@ impl Client for Socket {
     }
 
     fn is_msg_received(&self, msg_id: &u32) -> Result<bool, ()> {
-        Ok(self.is_seq_id_received(*msg_id))
+        self.is_seq_id_received(*msg_id)
     }
 
     fn send<B>(&mut self, bytes: B, send_opts: Self::SendOptions) -> Result<u32, Self::SendError>
@@ -83,7 +83,7 @@ impl ServClient for Socket {
     }
 
     fn is_msg_received(&self, msg_id: &u32) -> Result<bool, ()> {
-        Ok(self.is_seq_id_received(*msg_id))
+        self.is_seq_id_received(*msg_id)
     }
 
     fn ping(&self, seconds: f32) -> Option<f32> {
@@ -184,7 +184,7 @@ impl Server for Listener {
     }
 
     fn end(&mut self) {
-        // self.disconnect();
+        self.end();
     }
 
     fn disconnect(&mut self, k: &Self::Key) -> bool {

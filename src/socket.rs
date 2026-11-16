@@ -49,6 +49,16 @@ impl SocketStatus {
         }
     }
 
+    /// Status after a disconnection, from the reason steam gives
+    pub fn from_end_reason(end_reason: &NetConnectionEnd) -> Self {
+        match end_reason {
+            // the remote application closed the connection
+            NetConnectionEnd::App(_) => Self::Terminated { by_remote: true },
+            // anything else is a problem with the network, steam, or the remote not answering
+            _ => Self::LocalError,
+        }
+    }
+
     pub fn can_use_net_conn(&self) -> bool {
         matches!(self, Self::Connecting | Self::Connected)
     }
@@ -241,7 +251,9 @@ impl Socket {
             for ack_seq_id in raw_msg_in.common.acks() {
                 self.waiting_acks.remove(ack_seq_id);
             }
-            if msg_flags.contains(SendFlags::RELIABLE) {
+            // only messages with data have a seq_id to acknowledge: ack-only messages are reliable too, but acking
+            // them would make both sides send acks of acks back and forth forever
+            if raw_msg_in.common.has_data && msg_flags.contains(SendFlags::RELIABLE) {
                 self.received_seq_ids.push_back(raw_msg_in.common.seq_id);
             }
             if raw_msg_in.common.has_data {
@@ -318,22 +330,35 @@ impl Socket {
         if !self.status.can_use_net_conn() {
             return Err(Error::new("failed to send p2p steamworks sockets msg: disconnected"));
         }
+        if data.is_empty() {
+            // a message without data has no seq_id on the wire (see raw_msg), so it could never be acknowledged
+            return Err(Error::new("failed to send p2p steamworks sockets msg: empty messages can't be sent"));
+        }
         let seq_id = self.get_seq_id();
         let send_flags = if send_options.reliable {
             SendFlags::RELIABLE_NO_NAGLE
         } else {
             SendFlags::UNRELIABLE_NO_NAGLE
         };
+
+        let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, seq_id, data);
+        raw_msg_out.encode_into(&mut self.tmp_buff);
+        if let Err(e) = self.net_conn.send_message(&self.tmp_buff, send_flags) {
+            Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
+            return Err(Error::from_cause("failed to send p2p steamworks sockets msg", e));
+        }
         if send_options.reliable {
             self.waiting_acks.insert(seq_id);
         }
 
-        let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, seq_id, data);
-        raw_msg_out.encode_into(&mut self.tmp_buff);
-        self.net_conn.send_message(&self.tmp_buff, send_flags)
-            .map_err(|e| Error::from_cause("failed to send p2p steamworks sockets msg", e))?;
-
         Ok(seq_id)
+    }
+
+    /// Puts back the acks of a message that could not be sent, so they are sent with the next one
+    fn requeue_acks(received_seq_ids: &mut VecDeque<SeqId>, raw_msg_out: &raw_msg::RawMsgOut) {
+        for ack_seq_id in raw_msg_out.common.acks().iter().rev() {
+            received_seq_ids.push_front(*ack_seq_id);
+        }
     }
 
     /// Send non-sent acks if there are any to send.
@@ -343,14 +368,17 @@ impl Socket {
     /// 
     /// Automatically called by `post_processing`
     pub fn send_acks(&mut self) {
-        if self.received_seq_ids.len() == 0 {
-            return;
+        // a message holds a limited number of acks: send as many as needed, so they never pile up
+        while !self.received_seq_ids.is_empty() {
+            // a message without data doesn't carry its seq_id (see raw_msg), so don't use up one
+            let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, 0, &[]);
+            raw_msg_out.encode_into(&mut self.tmp_buff);
+            if let Err(e) = self.net_conn.send_message(&self.tmp_buff, SendFlags::RELIABLE_NO_NAGLE) {
+                log::warn!("failed to send p2p steamworks ack msg: {}", e);
+                Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
+                return;
+            }
         }
-        let seq_id = self.get_seq_id();
-        let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, seq_id, &[]);
-        raw_msg_out.encode_into(&mut self.tmp_buff);
-        let _r = self.net_conn.send_message(&self.tmp_buff, SendFlags::RELIABLE_NO_NAGLE)
-            .map_err(|e| Error::from_cause("failed to send p2p steamworks ack msg", e));
     }
 
     pub fn remote_identity(&self) -> NetworkingIdentity {
@@ -407,5 +435,10 @@ impl Socket {
 
     pub fn set_terminated(&mut self, by_remote: bool) {
         self.update_status(SocketStatus::Terminated { by_remote });
+    }
+
+    /// Sets the status from the reason steam gives for a disconnection
+    pub (crate) fn set_disconnected(&mut self, end_reason: &NetConnectionEnd) {
+        self.update_status(SocketStatus::from_end_reason(end_reason));
     }
 }

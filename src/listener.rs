@@ -116,7 +116,7 @@ impl Listener {
                     log::debug!("received event disconnected: {:?}", disconnected.remote());
                     let remote_identity = disconnected.remote();
                     if let Some(remote) = self.remotes.get_mut(&remote_identity) {
-                        remote.set_terminated(true);
+                        remote.set_disconnected(&disconnected.end_reason());
                     }
                 }
             }

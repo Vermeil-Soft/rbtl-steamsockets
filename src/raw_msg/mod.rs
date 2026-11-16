@@ -108,6 +108,10 @@ impl RawMsgIn {
             seq_id: 0,
         };
         common.ack_len = *data.get(0)? as usize;
+        // comes from the remote: more acks than a message can hold would overflow `raw_acks`
+        if common.ack_len > RawMsgCommon::ACK_MAX_LEN {
+            return None;
+        }
         let seq_id_offset = 1+ common.ack_len * std::mem::size_of::<u32>();
         let acks = data.get(1..seq_id_offset)?;
         let (chunks, _rest) = acks.as_chunks::<4>();
@@ -140,9 +144,11 @@ mod tests {
     use crate::common::SeqId;
 
     fn test_ser_deser(acks: &[SeqId], has_data: bool, seq_id: SeqId, data: &[u8]) {
+        let mut raw_acks = [0; RawMsgCommon::ACK_MAX_LEN];
+        raw_acks[0..acks.len()].copy_from_slice(acks);
         let common = RawMsgCommon {
             ack_len: acks.len(),
-            raw_acks: [0; RawMsgCommon::ACK_MAX_LEN],
+            raw_acks,
             has_data,
             seq_id
         };
@@ -152,7 +158,7 @@ mod tests {
         let mut buf_in = Vec::new();
         let raw_msg_in = RawMsgIn::decode_from(&mut buf_in, &raw_bytes).unwrap();
         assert_eq!(raw_msg_in.common.ack_len, common.ack_len);
-        assert_eq!(&raw_msg_in.common.raw_acks, &common.raw_acks);
+        assert_eq!(raw_msg_in.common.acks(), acks);
         assert_eq!(raw_msg_in.common.has_data, common.has_data);
         assert_eq!(raw_msg_in.common.seq_id, common.seq_id);
         assert_eq!(buf_in, data);
@@ -181,5 +187,16 @@ mod tests {
     #[test]
     fn test_encode_decode_max_acks_with_data() {
         test_ser_deser(&[1, 2, 3, 4, 5, 6, 7, 8], true, 4, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_decode_too_many_acks_is_refused() {
+        // a remote claiming 9 acks (one more than the max) used to make us panic
+        let mut raw_bytes = vec![9u8];
+        raw_bytes.extend(std::iter::repeat(0u8).take(9 * 4 + 4 + 1));
+        let mut buf_in = Vec::new();
+        assert!(RawMsgIn::decode_from(&mut buf_in, &raw_bytes).is_none());
+        let raw_bytes = [255u8; 2000];
+        assert!(RawMsgIn::decode_from(&mut buf_in, &raw_bytes).is_none());
     }
 }

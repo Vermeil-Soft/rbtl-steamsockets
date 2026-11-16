@@ -19,9 +19,9 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(source) = &self.source {
-            write!(f, "vs-rudp error {}, cause {}", self.msg, source)
+            write!(f, "rbtl-steamsockets error {}, cause {}", self.msg, source)
         } else {
-            write!(f, "vs-rudp error {}", self.msg)
+            write!(f, "rbtl-steamsockets error {}", self.msg)
         }
     }
 }

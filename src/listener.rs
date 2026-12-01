@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use steamworks::{
     Client as SteamClient, FriendFlags, networking_sockets::{ListenSocket},

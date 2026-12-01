@@ -4,8 +4,7 @@ use rbtl_core::{Client, Event, ServClient, Server, Status, ServerStateError};
 use steamworks::{Client as SteamClient, networking_types::NetworkingIdentity};
 
 use crate::{
-    Listener, Socket, SocketConfig, SeqId, Error, ListenerConfig, ConnectInfo,
-    SocketEvent, SocketCreateParams, SocketStatus, SendOptions
+    Listener, Socket, SocketConfig, Error, ListenerConfig, ConnectInfo, SocketCreateParams, SendOptions
 };
 
 impl Client for Socket {

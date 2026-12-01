@@ -110,6 +110,7 @@ impl Listener {
                         connected.take_connection(),
                         self.steam_client.networking_sockets(),
                         remote_identity.clone(),
+                        self.listener_config.socket_config.clone(),
                     );
                     self.remotes.insert(remote_identity, remote);
                 }

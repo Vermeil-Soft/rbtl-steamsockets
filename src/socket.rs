@@ -7,7 +7,7 @@ use crate::{
 use rbtl_core::{Status, Event};
 
 use steamworks::{
-    Client as SteamClient,
+    Client as SteamClient, SteamError,
     networking_sockets::{NetConnection, NetworkingSockets},
     networking_types::{
         AppNetConnectionEnd, NetworkingConfigEntry, NetworkingConfigValue, NetworkingIdentity,
@@ -145,7 +145,7 @@ impl SentMessages {
 pub struct Socket {
     /// None once we have closed the connection ourselves (steam's close consumes it)
     pub (crate) net_conn: Option<NetConnection>,
-    // temporary buffer reused to avoid reallocation
+    // temporary buffer for decoding received messages, reused to avoid reallocation
     tmp_buff: Vec<u8>,
     /// used to ask steam about the connection, e.g. the ping
     sockets: NetworkingSockets,
@@ -176,11 +176,18 @@ impl std::fmt::Debug for Socket {
 #[derive(Debug, Clone)]
 pub struct SendOptions {
     pub reliable: bool,
+    /// Index of the lane to send on, see `SocketConfig::lanes`. 0 (the default) always exists.
+    pub lane: u16,
 }
 
 impl SendOptions {
     pub fn new() -> Self {
-        Self { reliable: true }
+        Self { reliable: true, lane: 0 }
+    }
+
+    pub fn with_lane(mut self, lane: u16) -> Self {
+        self.lane = lane;
+        self
     }
 }
 
@@ -190,14 +197,42 @@ impl Default for SendOptions {
     }
 }
 
+/// An outbound message stream, see `NetworkingSockets::configure_connection_lanes`.
+///
+/// Reliable messages are only ordered with the other messages of their lane, so a late message on a lane
+/// doesn't block the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneConfig {
+    /// Lower values are sent first: a lane is only sent on when all the lanes with a lower value are empty.
+    pub priority: i32,
+    /// Proportion of the bandwidth this lane gets, relative to the other lanes of the same priority. Must be > 0.
+    pub weight: u16,
+}
+
+impl LaneConfig {
+    pub fn new(priority: i32, weight: u16) -> Self {
+        Self { priority, weight }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SocketConfig {
     pub timeout: Option<Duration>,
+    /// The lanes we send on: `SendOptions::lane` is an index in this list.
+    ///
+    /// Empty means a single lane, the default. Each side configures its own lanes, the receiver doesn't need to.
+    /// Lanes can be added later with `set_config`, but never removed.
+    pub lanes: Vec<LaneConfig>,
 }
 
 impl SocketConfig {
     pub fn new() -> Self {
-        Self { timeout: None }
+        Self { timeout: None, lanes: Vec::new() }
+    }
+
+    pub fn with_lanes(mut self, lanes: Vec<LaneConfig>) -> Self {
+        self.lanes = lanes;
+        self
     }
 }
 
@@ -238,6 +273,7 @@ impl Socket {
     }
 
     pub (crate) fn from_net_conn(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity, config: SocketConfig) -> Self {
+        Self::configure_lanes(&sockets, &net_conn, &config.lanes);
         Self {
             net_conn: Some(net_conn),
             sockets,
@@ -252,10 +288,24 @@ impl Socket {
     }
 
     /// Like `from_net_conn`, but instantly started in the connected state
-    pub (crate) fn from_listener(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity) -> Self {
-        let mut r = Self::from_net_conn(net_conn, sockets, remote_identity, Default::default());
+    pub (crate) fn from_listener(net_conn: NetConnection, sockets: NetworkingSockets, remote_identity: NetworkingIdentity, config: SocketConfig) -> Self {
+        let mut r = Self::from_net_conn(net_conn, sockets, remote_identity, config);
         r.update_status(SocketStatus::Connected);
         r
+    }
+
+    /// Steam can be told about the lanes before the connection is established.
+    fn configure_lanes(sockets: &NetworkingSockets, net_conn: &NetConnection, lanes: &[LaneConfig]) -> bool {
+        if lanes.is_empty() {
+            return true
+        }
+        let priorities: Vec<i32> = lanes.iter().map(|l| l.priority).collect();
+        let weights: Vec<u16> = lanes.iter().map(|l| l.weight).collect();
+        if let Err(e) = sockets.configure_connection_lanes(net_conn, lanes.len() as i32, &priorities, &weights) {
+            log::error!("failed to configure {} steamworks sockets lanes: {}", lanes.len(), e);
+            return false
+        }
+        true
     }
 
     pub fn new(steam: &SteamClient, create_params: SocketCreateParams) -> Result<Self, Error> {
@@ -401,9 +451,12 @@ impl Socket {
             SendFlags::UNRELIABLE_NO_NAGLE
         };
 
-        let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, seq_id, data);
-        raw_msg_out.encode_into(&mut self.tmp_buff);
-        if let Err(e) = net_conn.send_message(&self.tmp_buff, send_flags) {
+        // acks only go with reliable messages: if an unreliable one is lost, its acks would be lost with it.
+        // They are sent with the next reliable message, or by `send_acks`.
+        let mut no_acks = VecDeque::new();
+        let acks = if send_options.reliable { &mut self.received_seq_ids } else { &mut no_acks };
+        let raw_msg_out = raw_msg::RawMsgOut::new(acks, seq_id, data);
+        if let Err(e) = Self::send_raw(&self.sockets, net_conn, &raw_msg_out, send_flags, send_options.lane) {
             Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
             return Err(Error::from_cause("failed to send p2p steamworks sockets msg", e));
         }
@@ -411,6 +464,18 @@ impl Socket {
         self.sent_messages.push(if send_options.reliable { SentMessage::WaitingAck } else { SentMessage::Unreliable });
 
         Ok(seq_id)
+    }
+
+    /// Encodes the message directly in a buffer allocated by steam, which then takes ownership of it.
+    ///
+    /// `NetConnection::send_message` would copy the encoded bytes, and only sends on lane 0.
+    fn send_raw(sockets: &NetworkingSockets, net_conn: &NetConnection, raw_msg_out: &raw_msg::RawMsgOut, send_flags: SendFlags, lane: u16) -> Result<(), SteamError> {
+        let mut message = sockets.networking_utils().allocate_message(raw_msg_out.encoded_len());
+        raw_msg_out.encode_to(message.data_mut());
+        message.set_connection(net_conn);
+        message.set_send_flags(send_flags);
+        message.set_lane(lane);
+        sockets.send_messages([message]).pop().expect("one result per message sent").map(|_| ())
     }
 
     /// Puts back the acks of a message that could not be sent, so they are sent with the next one
@@ -432,8 +497,7 @@ impl Socket {
         while !self.received_seq_ids.is_empty() {
             // a message without data doesn't carry its seq_id (see raw_msg), so don't use up one
             let raw_msg_out = raw_msg::RawMsgOut::new(&mut self.received_seq_ids, 0, &[]);
-            raw_msg_out.encode_into(&mut self.tmp_buff);
-            if let Err(e) = net_conn.send_message(&self.tmp_buff, SendFlags::RELIABLE_NO_NAGLE) {
+            if let Err(e) = Self::send_raw(&self.sockets, net_conn, &raw_msg_out, SendFlags::RELIABLE_NO_NAGLE, 0) {
                 log::warn!("failed to send p2p steamworks ack msg: {}", e);
                 Self::requeue_acks(&mut self.received_seq_ids, &raw_msg_out);
                 return;
@@ -464,7 +528,8 @@ impl Socket {
             return false
         }
         let Some(net_conn) = &self.net_conn else { return false };
-        if let Some(timeout) = &self.config.timeout {
+        let ok_lanes = Self::configure_lanes(&self.sockets, net_conn, &self.config.lanes);
+        let ok_timeout = if let Some(timeout) = &self.config.timeout {
             let timeout_ms = timeout.as_millis() as i32;
             let ok1 = net_conn.set_config_value(NetworkingConfigEntry::new_int32(
                 NetworkingConfigValue::TimeoutInitial, timeout_ms
@@ -477,7 +542,8 @@ impl Socket {
             let ok1 = net_conn.unset_config_value(NetworkingConfigValue::TimeoutInitial);
             let ok2 = net_conn.unset_config_value(NetworkingConfigValue::TimeoutConnected);
             ok1 && ok2
-        }
+        };
+        ok_lanes && ok_timeout
     }
 
     pub fn set_config(&mut self, config: SocketConfig) -> bool {

@@ -60,14 +60,23 @@ impl<'a> RawMsgOut<'a> {
         Self { common, data }
     }
 
-    pub fn encode_into(&self, buf: &mut Vec<u8>) {
-        buf.clear();
+    /// Size of the encoded message, the buffer given to `encode_to` must be exactly this size
+    pub fn encoded_len(&self) -> usize {
+        let acks_common_len = 1 + self.common.ack_len * std::mem::size_of::<SeqId>();
         if self.common.has_data {
             // ack_len + acks + seq_id + data
-            buf.resize(1 + self.common.ack_len as usize * std::mem::size_of::<u32>() + 4 + self.data.len(), 0u8);
+            acks_common_len + std::mem::size_of::<SeqId>() + self.data.len()
         } else {
-            buf.resize(1 + self.common.ack_len as usize * std::mem::size_of::<u32>(), 0u8);
+            // ack_len + acks
+            acks_common_len
         }
+    }
+
+    /// Encodes the message in `buf`, which must be `encoded_len()` long, e.g. the buffer of a steam message.
+    ///
+    /// Panics if `buf` is not the right size.
+    pub fn encode_to(&self, buf: &mut [u8]) {
+        assert_eq!(buf.len(), self.encoded_len(), "buffer has the wrong size for the raw msg");
 
         let ack_len = self.common.ack_len;
 
@@ -89,6 +98,13 @@ impl<'a> RawMsgOut<'a> {
             let data_offset = seq_id_offset + 4;
             buf[data_offset .. data_offset + self.data.len()].copy_from_slice(&self.data);
         }
+    }
+
+    #[cfg(test)]
+    pub fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.clear();
+        buf.resize(self.encoded_len(), 0u8);
+        self.encode_to(buf);
     }
 } 
 
@@ -155,6 +171,7 @@ mod tests {
         let mut raw_bytes = Vec::new();
         let msg_out = RawMsgOut { common, data };
         msg_out.encode_into(&mut raw_bytes);
+        assert_eq!(raw_bytes.len(), msg_out.encoded_len());
         let mut buf_in = Vec::new();
         let raw_msg_in = RawMsgIn::decode_from(&mut buf_in, &raw_bytes).unwrap();
         assert_eq!(raw_msg_in.common.ack_len, common.ack_len);
@@ -187,6 +204,15 @@ mod tests {
     #[test]
     fn test_encode_decode_max_acks_with_data() {
         test_ser_deser(&[1, 2, 3, 4, 5, 6, 7, 8], true, 4, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_encode_to_wrong_size_panics() {
+        let mut acks = VecDeque::from([1, 2]);
+        let msg_out = RawMsgOut::new(&mut acks, 4, &[1, 2, 3]);
+        let mut buf = vec![0u8; msg_out.encoded_len() - 1];
+        msg_out.encode_to(&mut buf);
     }
 
     #[test]

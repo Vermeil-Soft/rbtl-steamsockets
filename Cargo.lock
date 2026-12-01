@@ -354,7 +354,6 @@ dependencies = [
 [[package]]
 name = "steamworks"
 version = "0.13.1"
-source = "git+https://github.com/Noxime/steamworks-rs.git?rev=099424d8#099424d8446ca3a5e3eb93e178f71b03efd35390"
 dependencies = [
  "bitflags",
  "pastey",
@@ -365,7 +364,6 @@ dependencies = [
 [[package]]
 name = "steamworks-sys"
 version = "0.13.0"
-source = "git+https://github.com/Noxime/steamworks-rs.git?rev=099424d8#099424d8446ca3a5e3eb93e178f71b03efd35390"
 
 [[package]]
 name = "subtle"

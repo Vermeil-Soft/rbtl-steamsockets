@@ -12,3 +12,6 @@ log = "0.4"
 
 [dev-dependencies]
 rbtl = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "4c9cd405", default-features = false }
+# lane support (NetworkingMessage::set_lane) is not in the pinned rev yet: remove once it's pushed and pinned
+[patch."https://github.com/Noxime/steamworks-rs.git"]
+steamworks = { path = "../steamworks-rs" }

@@ -6,9 +6,9 @@ edition = "2024"
 [dependencies]
 # steamworks = { version = ">=0.13, <1" }
 steamworks = { git = "https://github.com/Vermeil-Soft/steamworks-rs.git", branch = "networkingsocket-lanefix" }
-rbtl-core = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "4ac93d715d5" }
+rbtl-core = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "8d18f047fcc0b" }
 hashbrown = ">=0.9, <1"
 log = "0.4"
 
 [dev-dependencies]
-rbtl = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "4ac93d715d5", default-features = false }
+rbtl = { git = "https://github.com/Vermeil-Soft/rbtl.git", rev = "8d18f047fcc0b", default-features = false }
